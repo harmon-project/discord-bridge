@@ -22,23 +22,64 @@ const DISCORD_MAX_ATTACHMENTS_PER_MESSAGE = 10;
 interface Pair {
 	discordChannelId: string;
 	harmonChannelId: string;
+	webhookName: string;
 	harmon: HarmonClient;
+}
+
+/** Join the Harmon channels before the caller opens a Discord Gateway session. */
+export async function connectHarmonChannels(
+	config: BridgeConfig,
+	identity: HarmonIdentity,
+): Promise<Pair[]> {
+	const profileName = config.harmon.profileName;
+	if (!profileName) throw new Error("config.harmon.profileName must be set");
+
+	const pairs: Pair[] = [];
+	for (const { discordChannelId, harmonChannelId, webhookName } of config.channels) {
+		const harmon = new HarmonClient(
+			config.harmon.url,
+			identity,
+			harmonChannelId,
+			profileName,
+		);
+
+		harmon.on("ready", () => {
+			console.log(`[bridge] joined Harmon channel ${harmonChannelId}`);
+		});
+		harmon.on("disconnected", () => {
+			console.warn(
+				`[bridge] Harmon connection for ${harmonChannelId} dropped, reconnecting...`,
+			);
+		});
+
+		try {
+			await harmon.connect();
+			pairs.push({ discordChannelId, harmonChannelId, webhookName, harmon });
+		} catch (error) {
+			harmon.close();
+			for (const pair of pairs) pair.harmon.close();
+			throw new Error(
+				`Failed to connect to Harmon channel ${harmonChannelId}; Discord login was skipped`,
+				{ cause: error },
+			);
+		}
+	}
+
+	return pairs;
 }
 
 export async function startBridge(
 	discord: DiscordClient,
 	config: BridgeConfig,
 	identity: HarmonIdentity,
+	pairs: Pair[],
 ) {
 	const ourPublicKeyZ32 = uint8ArrayToZ32(identity.publicKey);
 	const harmonHttpUrl = deriveHttpUrl(config.harmon.url);
-	const pairs: Pair[] = [];
 
-	for (const {
-		discordChannelId,
-		harmonChannelId,
-		webhookName,
-	} of config.channels) {
+	for (const pair of pairs) {
+		const { discordChannelId, harmonChannelId, webhookName, harmon } = pair;
+
 		const channel = await discord.channels.fetch(discordChannelId);
 		if (!channel || channel.type !== ChannelType.GuildText) {
 			throw new Error(
@@ -50,32 +91,6 @@ export async function startBridge(
 			channel as TextChannel,
 			webhookName,
 		);
-		const profileName = config.harmon.profileName;
-
-		if (!profileName) {
-			console.error("[bridge] config.harmon.profileName must be set");
-			return;
-		}
-
-		const harmon = new HarmonClient(
-			config.harmon.url,
-			identity,
-			harmonChannelId,
-			profileName,
-		);
-
-		const pair: Pair = { discordChannelId, harmonChannelId, harmon };
-		pairs.push(pair);
-
-		harmon.on("ready", () => {
-			console.log(`[bridge] joined Harmon channel ${harmonChannelId}`);
-		});
-
-		harmon.on("disconnected", () => {
-			console.warn(
-				`[bridge] Harmon connection for ${harmonChannelId} dropped, reconnecting...`,
-			);
-		});
 
 		harmon.on("error", (error) => {
 			console.error(`[bridge] Harmon error for ${harmonChannelId}:`, error);
@@ -137,8 +152,6 @@ export async function startBridge(
 				);
 			}
 		});
-
-		harmon.connect();
 	}
 
 	discord.on("messageCreate", async (message) => {

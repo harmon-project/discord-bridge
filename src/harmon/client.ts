@@ -36,32 +36,72 @@ export class HarmonClient extends EventEmitter {
 		super();
 	}
 
-	connect() {
+	connect(): Promise<CurrentChannel> {
 		const rpc = new JsonRpcClient<ClientToServerEvents, ServerToClientEvents>(this.wsUrl);
 		this.rpc = rpc;
 
-		rpc.onOpen = async () => {
-			try {
-				await this.authenticate();
+		return new Promise((resolve, reject) => {
+			let connected = false;
+			const timeout = setTimeout(() => {
+				fail(new Error(`Timed out connecting to Harmon channel ${this.channelId}`));
+			}, 30_000);
 
-				// join_channel requires a profile row to already exist for our
-				// public key (server/src/routes/ws/channel.rs), and the only way
-				// one gets created is this upsert - a fresh identity has none yet.
-				await this.step("updateProfile", () => rpc.call("updateProfile", this.profileName));
+			const cleanup = () => {
+				clearTimeout(timeout);
+				this.off("ready", handleReady);
+				this.off("error", handleInitialError);
+				this.off("disconnected", handleInitialDisconnect);
+			};
 
-				const channel = await this.step("joinChannel", () => rpc.call("joinChannel", this.channelId));
-				this.emit("ready", channel);
-			} catch (error) {
-				this.emit("error", error);
-			}
-		};
+			const fail = (error: unknown) => {
+				if (connected) return;
+				connected = true;
+				cleanup();
+				rpc.close();
+				reject(error);
+			};
 
-		rpc.onClose = () => {
-			this.emit("disconnected");
-		};
+			const handleReady = (channel: CurrentChannel) => {
+				if (connected) return;
+				connected = true;
+				cleanup();
+				resolve(channel);
+			};
 
-		rpc.on("messageReceived", (message) => {
-			this.emit("message", message);
+			const handleInitialError = (error: unknown) => fail(error);
+			const handleInitialDisconnect = () =>
+				fail(new Error(`Disconnected before joining Harmon channel ${this.channelId}`));
+
+			this.on("ready", handleReady);
+			this.on("error", handleInitialError);
+			this.on("disconnected", handleInitialDisconnect);
+			this.on("error", (error) => {
+				console.error(`[harmon] error for channel ${this.channelId}:`, error);
+			});
+
+			rpc.onOpen = async () => {
+				try {
+					await this.authenticate();
+
+					// join_channel requires a profile row to already exist for our
+					// public key (server/src/routes/ws/channel.rs), and the only way
+					// one gets created is this upsert - a fresh identity has none yet.
+					await this.step("updateProfile", () => rpc.call("updateProfile", this.profileName));
+
+					const channel = await this.step("joinChannel", () => rpc.call("joinChannel", this.channelId));
+					this.emit("ready", channel);
+				} catch (error) {
+					this.emit("error", error);
+				}
+			};
+
+			rpc.onClose = () => {
+				this.emit("disconnected");
+			};
+
+			rpc.on("messageReceived", (message) => {
+				this.emit("message", message);
+			});
 		});
 	}
 

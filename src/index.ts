@@ -5,7 +5,7 @@ import { WebSocket } from "ws";
 import { loadConfig } from "./config.js";
 import { loadOrCreateIdentity } from "./harmon/identity.js";
 import { createDiscordClient } from "./discord/bot.js";
-import { startBridge } from "./bridge.js";
+import { connectHarmonChannels, startBridge } from "./bridge.js";
 
 // Harmon's vendored client (src/harmon/vendor/websocke.ts) expects a global
 // WebSocket constructor, same as browsers provide. Node's own native
@@ -28,12 +28,18 @@ async function main() {
 		throw new Error("DISCORD_TOKEN is not set (see .env.example)");
 	}
 
+	// Validate every Harmon connection before consuming a Discord Gateway session.
+	const harmonPairs = await connectHarmonChannels(config, identity);
+
 	const discord = createDiscordClient();
 
-	discord.once("ready", async (client) => {
+	discord.once("ready", (client) => {
 		console.log(`[discord] logged in as ${client.user.tag}`);
-		await startBridge(discord, config, identity);
-		console.log("[bridge] up and relaying");
+		void startBridge(discord, config, identity, harmonPairs)
+			.then(() => console.log("[bridge] up and relaying"))
+			.catch((error) => {
+				console.error("[bridge] failed to initialize Discord channels:", error);
+			});
 	});
 
 	await discord.login(token);
